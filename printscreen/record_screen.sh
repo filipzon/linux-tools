@@ -15,3 +15,4 @@ if [[ "$region" =~ ^-?[0-9]+,-?[0-9]+\ [0-9]+x[0-9]+$ ]]; then
     wf-recorder -p g=5 -g "$region" --audio=alsa_output.pci-0000_00_1b.0.analog-stereo.monitor -f "$OUTPUT_DIR/my_record $(date).mp4" &
     $DIR/scriptable_tray --action "kill $!" --icon $DIR/rec_icon.png
 fi
+rm -rf /tmp/captures/
