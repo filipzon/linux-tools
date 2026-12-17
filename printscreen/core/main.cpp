@@ -1,5 +1,6 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
+#include <SDL2/SDL_syswm.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -9,8 +10,18 @@
 
 #include "detection.h"
 
-#include <cstdlib>
+#include <cerrno>
+#include <cstring>
+#include <chrono>
 #include <fstream>
+#include <signal.h>
+#include <spawn.h>
+#include <sstream>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <wayland-client.h>
+
+extern char** environ;
 
 
 struct DisplayWindow {
@@ -117,20 +128,232 @@ static void DestroyWindows(std::vector<DisplayWindow>& windows) {
     }
 }
 
+static SDL_Rect ScriptOverlayRect(const DisplayWindow& display, const SDL_Rect& crop) {
+    return {display.imageBounds.x + crop.x, display.imageBounds.y + crop.y,
+            crop.w, crop.h};
+}
+
+static void DrawScriptPreview(DisplayWindow& display, const SDL_Rect& crop, bool transparent,
+                              Uint64 previewStart) {
+    const SDL_Rect frame = ScriptOverlayRect(display, crop);
+    SDL_SetRenderDrawColor(display.renderer, 0, 0, 0, 0);
+    SDL_RenderClear(display.renderer);
+    if (!transparent) SDL_RenderCopy(display.renderer, display.texture, &crop, &frame);
+    constexpr Uint64 flipIntervalMs = 400;
+    const bool flipped = ((SDL_GetTicks64() - previewStart) / flipIntervalMs) % 2 != 0;
+    const SDL_Color red{255, 45, 45, 255};
+    const SDL_Color blue{40, 110, 255, 255};
+    const SDL_Color base = flipped ? blue : red;
+    const SDL_Color alternate = flipped ? red : blue;
+    SDL_SetRenderDrawColor(display.renderer, base.r, base.g, base.b, base.a);
+    SDL_RenderDrawRect(display.renderer, &frame);
+
+    constexpr int dashLength = 16;
+    constexpr int dashPeriod = 2 * dashLength;
+    SDL_SetRenderDrawColor(display.renderer, alternate.r, alternate.g, alternate.b, alternate.a);
+    for (int x = 0; x < frame.w; x += dashPeriod) {
+        const int right = frame.x + std::min(x + dashLength, frame.w) - 1;
+        SDL_RenderDrawLine(display.renderer, frame.x + x, frame.y, right, frame.y);
+        SDL_RenderDrawLine(display.renderer, frame.x + x, frame.y + frame.h - 1,
+                           right, frame.y + frame.h - 1);
+    }
+    for (int y = 1; y < frame.h - 1; y += dashPeriod) {
+        const int bottom = frame.y + std::min(y + dashLength, frame.h - 1) - 1;
+        SDL_RenderDrawLine(display.renderer, frame.x, frame.y + y, frame.x, bottom);
+        SDL_RenderDrawLine(display.renderer, frame.x + frame.w - 1, frame.y + y,
+                           frame.x + frame.w - 1, bottom);
+    }
+    SDL_RenderPresent(display.renderer);
+}
+
+struct WaylandCompositorBinding {
+    wl_compositor* compositor = nullptr;
+};
+
+static void HandleWaylandGlobal(void* data, wl_registry* registry, uint32_t name,
+                               const char* interface, uint32_t version) {
+    auto* binding = static_cast<WaylandCompositorBinding*>(data);
+    if (std::strcmp(interface, wl_compositor_interface.name) == 0) {
+        binding->compositor = static_cast<wl_compositor*>(wl_registry_bind(
+            registry, name, &wl_compositor_interface, std::min(version, 1u)));
+    }
+}
+
+static void HandleWaylandGlobalRemove(void*, wl_registry*, uint32_t) {}
+
+static bool SetWaylandInputRegion(SDL_Window* window, int x, int y, int width, int height) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(window, &info) != SDL_TRUE ||
+        info.subsystem != SDL_SYSWM_WAYLAND || info.info.wl.display == nullptr ||
+        info.info.wl.surface == nullptr) {
+        return false;
+    }
+
+    wl_registry* registry = wl_display_get_registry(info.info.wl.display);
+    if (registry == nullptr) return false;
+    WaylandCompositorBinding binding;
+    const wl_registry_listener listener{HandleWaylandGlobal, HandleWaylandGlobalRemove};
+    wl_registry_add_listener(registry, &listener, &binding);
+    bool success = wl_display_roundtrip(info.info.wl.display) >= 0 &&
+                   binding.compositor != nullptr;
+    wl_region* region = success ? wl_compositor_create_region(binding.compositor) : nullptr;
+    if (region == nullptr) success = false;
+    if (success) {
+        wl_region_add(region, x, y, width, height);
+        wl_surface_set_input_region(info.info.wl.surface, region);
+        success = wl_display_roundtrip(info.info.wl.display) >= 0;
+    }
+    if (region != nullptr) wl_region_destroy(region);
+    if (binding.compositor != nullptr) wl_compositor_destroy(binding.compositor);
+    wl_registry_destroy(registry);
+    return success;
+}
+
+static bool ProcessGroupExists(pid_t processGroup) {
+    if (kill(-processGroup, 0) == 0) return true;
+    return errno == EPERM;
+}
+
+static bool RunBeforeOutputScript(const std::string& path, std::string selection,
+                                 std::vector<DisplayWindow>& windows,
+                                 DisplayWindow& selected, const SDL_Rect& crop,
+                                 bool transparent) {
+    selection.pop_back();
+    // Keep only the selected monitor's fullscreen overlay.
+    for (auto& other : windows) {
+        if (&other == &selected) continue;
+        SDL_DestroyTexture(other.texture);
+        SDL_DestroyRenderer(other.renderer);
+        SDL_DestroyWindow(other.window);
+        other.texture = nullptr;
+        other.renderer = nullptr;
+        other.window = nullptr;
+    }
+    const Uint64 previewStart = SDL_GetTicks64();
+    SDL_ShowWindow(selected.window);
+
+    const SDL_Rect frame = ScriptOverlayRect(selected, crop);
+    if (!SetWaylandInputRegion(selected.window, frame.x, frame.y, frame.w, frame.h)) {
+        std::cerr << "Can't set Wayland input region for --script overlay; closing overlay\n";
+        SDL_DestroyTexture(selected.texture);
+        SDL_DestroyRenderer(selected.renderer);
+        SDL_DestroyWindow(selected.window);
+        selected.texture = nullptr;
+        selected.renderer = nullptr;
+        selected.window = nullptr;
+    }
+    if (selected.window != nullptr) DrawScriptPreview(selected, crop, transparent, previewStart);
+
+    // Discard input queued during the transition so only a new click cancels.
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    int error = posix_spawn_file_actions_init(&actions);
+    bool actionsInitialized = error == 0;
+    pid_t child;
+    bool attributesInitialized = false;
+    if (error == 0) {
+        error = posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDOUT_FILENO);
+        if (error == 0) {
+            error = posix_spawnattr_init(&attributes);
+            attributesInitialized = error == 0;
+        }
+        if (error == 0) error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+        if (error == 0) error = posix_spawnattr_setpgroup(&attributes, 0);
+        if (error == 0) {
+            char* args[] = {const_cast<char*>(path.c_str()), selection.data(), nullptr};
+            error = posix_spawn(&child, path.c_str(), &actions, &attributes, args, environ);
+        }
+    }
+    if (attributesInitialized) posix_spawnattr_destroy(&attributes);
+    if (actionsInitialized) posix_spawn_file_actions_destroy(&actions);
+    if (error != 0) {
+        std::cerr << "Can't run --script script " << path << ": "
+                  << std::strerror(error) << '\n';
+        return false;
+    }
+
+    int status = 0;
+    pid_t result = 0;
+    bool cancelled = false;
+    while (result == 0) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT &&
+                selected.window != nullptr && event.button.windowID == selected.windowId &&
+                event.button.x >= frame.x && event.button.y >= frame.y &&
+                event.button.x < frame.x + frame.w && event.button.y < frame.y + frame.h) {
+                cancelled = true;
+                break;
+            }
+        }
+        if (cancelled) break;
+        if (selected.window != nullptr) DrawScriptPreview(selected, crop, transparent, previewStart);
+        result = waitpid(child, &status, WNOHANG);
+        if (result == 0) SDL_Delay(16);
+        else if (result == -1 && errno == EINTR) result = 0;
+    }
+
+    if (cancelled) {
+        kill(-child, SIGTERM);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool groupStillExists = ProcessGroupExists(child);
+        bool deadlineReached = false;
+        while (groupStillExists) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                deadlineReached = true;
+                break;
+            }
+            if (result == 0) {
+                result = waitpid(child, &status, WNOHANG);
+                if (result == -1 && errno == EINTR) result = 0;
+            }
+            groupStillExists = ProcessGroupExists(child);
+            if (groupStillExists) SDL_Delay(20);
+        }
+        if (deadlineReached && ProcessGroupExists(child)) {
+            kill(-child, SIGKILL);
+        }
+        if (result == 0) {
+            do {
+                result = waitpid(child, &status, 0);
+            } while (result == -1 && errno == EINTR);
+        }
+    }
+
+    if (cancelled) {
+        // Cancellation is expected; omit the script status and selection output.
+    } else if (result == -1) {
+        std::cerr << "Can't wait for --script script " << path << ": "
+                  << std::strerror(errno) << '\n';
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        std::cerr << "--script script " << path << " exited with status "
+                  << WEXITSTATUS(status) << '\n';
+    } else if (WIFSIGNALED(status)) {
+        std::cerr << "--script script " << path << " terminated by signal "
+                  << WTERMSIG(status) << '\n';
+    }
+    return cancelled;
+}
+
 static void PrintHelp(const char* program) {
     std::cout << "Usage: " << program
-              << " [--debug] [--transparent] [--format magick|wf-recorder]\n"
+              << " [--debug] [--transparent] [--format magick|wf-recorder] [--script SCRIPT]\n"
               << "Options:\n"
               << "  --debug      Show the detection steps.\n"
               << "  --transparent  Show the desktop behind selection frames and lines.\n"
               << "  --format       magick: monitor and monitor-relative crop (default).\n"
               << "                 wf-recorder: absolute x,y WxH geometry.\n"
+              << "  --script SCRIPT  Pass the selection to an executable script before printing it.\n"
               << "  --help, --halp Show this help.\n";
 }
 
 int main(int argc, char** argv) {
     bool animate = false;
     bool transparent = false;
+    std::string scriptPath;
     OutputFormat outputFormat = OutputFormat::Magick;
     for (int i = 1; i < argc; ++i) {
         const std::string argument(argv[i]);
@@ -138,6 +361,13 @@ int main(int argc, char** argv) {
             animate = true;
         } else if (argument == "--transparent") {
             transparent = true;
+        } else if (argument == "--script") {
+            if (++i >= argc || argv[i][0] == '\0' || std::string(argv[i]).rfind("--", 0) == 0) {
+                std::cerr << "Missing script path for --script\n";
+                PrintHelp(argv[0]);
+                return 1;
+            }
+            scriptPath = argv[i];
         } else if (argument == "--format") {
             if (++i >= argc) {
                 std::cerr << "Missing value for --format\n";
@@ -165,9 +395,8 @@ int main(int argc, char** argv) {
     }
     // Use native Wayland rather than XWayland for transparent EGL surfaces.
     SDL_SetHintWithPriority(SDL_HINT_VIDEODRIVER, "wayland", SDL_HINT_OVERRIDE);
-    if (transparent) {
-        SDL_SetHint(SDL_HINT_VIDEO_EGL_ALLOW_TRANSPARENCY, "1");
-    }
+    const bool needAlpha = transparent || !scriptPath.empty();
+    if (needAlpha) SDL_SetHint(SDL_HINT_VIDEO_EGL_ALLOW_TRANSPARENCY, "1");
     // A click that focuses a monitor's overlay must also select its region.
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
@@ -185,7 +414,7 @@ int main(int argc, char** argv) {
     std::vector<DisplayWindow> windows;
     windows.reserve(static_cast<std::size_t>(displayCount));
 
-    if (transparent && SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8) != 0) {
+    if (needAlpha && SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8) != 0) {
         std::cerr << "Can't request an alpha channel: " << SDL_GetError() << '\n';
         SDL_Quit();
         return 1;
@@ -247,12 +476,12 @@ int main(int argc, char** argv) {
             display.image.height,
         };
         display.window = SDL_CreateWindow(
-            "Wybor obszaru", SDL_WINDOWPOS_UNDEFINED_DISPLAY(index),
+            "Screen region selector", SDL_WINDOWPOS_UNDEFINED_DISPLAY(index),
             SDL_WINDOWPOS_UNDEFINED_DISPLAY(index),
             display.displayBounds.w, display.displayBounds.h,
             SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS |
                 SDL_WINDOW_ALWAYS_ON_TOP | SDL_WINDOW_SKIP_TASKBAR |
-                (transparent ? SDL_WINDOW_OPENGL : 0));
+                (needAlpha ? SDL_WINDOW_OPENGL : 0));
         if (display.window != nullptr) {
             display.renderer = SDL_CreateRenderer(
                 display.window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
@@ -287,6 +516,9 @@ int main(int argc, char** argv) {
     SDL_Point selectionStart{0, 0};
     SDL_Rect detectedAtPress{0, 0, 0, 0};
     char mode = 'd';
+    std::ostringstream selectionOutput;
+    Uint32 scriptWindowId = 0;
+    SDL_Rect scriptCrop{0, 0, 0, 0};
     SDL_Event event;
 
     while (running) {
@@ -452,8 +684,10 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (outputDisplay != nullptr && rect.w > 0 && rect.h > 0) {
+                        scriptWindowId = outputDisplay->windowId;
+                        scriptCrop = rect;
                         if (outputFormat == OutputFormat::Magick) {
-                            std::cout << outputDisplay->outputName << ' '
+                            selectionOutput << outputDisplay->outputName << ' '
                                       << rect.w << 'x' << rect.h << '+'
                                       << rect.x << '+' << rect.y << '\n';
                         } else {
@@ -461,7 +695,7 @@ int main(int argc, char** argv) {
                                           outputDisplay->imageBounds.x + rect.x;
                             const int y = outputDisplay->displayBounds.y +
                                           outputDisplay->imageBounds.y + rect.y;
-                            std::cout << x << ',' << y << ' '
+                            selectionOutput << x << ',' << y << ' '
                                       << rect.w << 'x' << rect.h << '\n';
                         }
                     }
@@ -543,8 +777,19 @@ int main(int argc, char** argv) {
 
 
 
+    const std::string selection = selectionOutput.str();
+    bool scriptCancelled = false;
+    if (!selection.empty()) {
+        if (!scriptPath.empty()) {
+            if (DisplayWindow* selected = FindWindow(windows, scriptWindowId)) {
+                scriptCancelled = RunBeforeOutputScript(scriptPath, selection, windows, *selected,
+                                                        scriptCrop, transparent);
+            }
+        }
+    }
     DestroyWindows(windows);
     IMG_Quit();
     SDL_Quit();
+    if (!selection.empty() && !scriptCancelled) std::cout << selection;
     return 0;
 }

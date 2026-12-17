@@ -10,12 +10,17 @@ does the same after a three-second delay.
 
 ![Screen capture selection demonstration](animation.gif)
 
+When using the selector's `--script SCRIPT` option, the selected crop remains
+visible in a one-pixel red-and-blue frame while the script runs, and other monitor overlays
+close. Clicks outside the frame pass through to the desktop; a new left click
+inside the frame cancels the script.
+
 ## Requirements
 
 Install the runtime and build dependencies, including `wf-recorder` for recording:
 
 ```sh
-sudo apt install grim wlr-randr wl-clipboard imagemagick build-essential pkg-config libsdl2-dev libsdl2-image-dev wf-recorder
+sudo apt install grim wlr-randr wl-clipboard imagemagick build-essential pkg-config libsdl2-dev libsdl2-image-dev libwayland-dev wf-recorder
 ```
 
 Build the selection tool:
